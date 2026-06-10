@@ -1,0 +1,3 @@
+-keep class com.antiscroll.app.accessibility.** { *; }
+-keep class com.antiscroll.app.data.** { *; }
+-dontwarn kotlin.**

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AntiScroll</string>
+    <string name="accessibility_service_label">AntiScroll Protection</string>
+    <string name="accessibility_service_description">AntiScroll monitors your screen to automatically detect and block YouTube Shorts and other addictive short-form content, helping you reclaim your focus.</string>
+    <string name="accessibility_service_summary">Blocks YouTube Shorts and addictive content</string>
+</resources>
