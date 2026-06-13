@@ -22,17 +22,27 @@ import com.antiscroll.app.ui.theme.AntiScrollColors
 import com.antiscroll.app.viewmodel.MainViewModel
 
 @Composable
-fun SettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) {
-    val state by viewModel.state.collectAsState()
+fun SettingsScreen(
+    viewModel: MainViewModel,
+    onBack: () -> Unit,
+    onNavigateToFeedback: () -> Unit
+) {
+    val state   by viewModel.state.collectAsState()
     val context = LocalContext.current
 
     Box(modifier = Modifier.fillMaxSize().background(
-        Brush.verticalGradient(listOf(AntiScrollColors.DeepCharcoal, AntiScrollColors.Charcoal)))) {
+        Brush.verticalGradient(listOf(AntiScrollColors.DeepCharcoal, AntiScrollColors.Charcoal))
+    )) {
         Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+
+            // ── Top bar ──────────────────────────────────────────────────────
             Row(modifier = Modifier.fillMaxWidth().padding(22.dp, 18.dp),
-                horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Box(modifier = Modifier.size(38.dp).background(AntiScrollColors.SurfaceCard, CircleShape)
-                    .clip(CircleShape).clickable { onBack() }, contentAlignment = Alignment.Center) {
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically) {
+                Box(modifier = Modifier.size(38.dp)
+                    .background(AntiScrollColors.SurfaceCard, CircleShape)
+                    .clip(CircleShape).clickable { onBack() },
+                    contentAlignment = Alignment.Center) {
                     Text("←", color = AntiScrollColors.White, fontSize = 16.sp)
                 }
                 Text("SETTINGS", style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
@@ -40,7 +50,10 @@ fun SettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) {
                 Spacer(Modifier.size(38.dp))
             }
 
-            Column(modifier = Modifier.padding(horizontal = 18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(modifier = Modifier.padding(horizontal = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+
+                // ── Accessibility warning ─────────────────────────────────────
                 if (!state.isAccessibilityEnabled) {
                     Box(modifier = Modifier.fillMaxWidth()
                         .background(AntiScrollColors.RedOrange.copy(.12f), RoundedCornerShape(12.dp))
@@ -60,46 +73,81 @@ fun SettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) {
                     }
                 }
 
+                // ── Blocking ─────────────────────────────────────────────────
                 SettingsGroup("BLOCKING") {
-                    ToggleRow("🚫", "YouTube Shorts", "Auto-detect and close Shorts", state.blockYouTubeShorts) { viewModel.setBlockYouTubeShorts(it) }
+                    ToggleRow("🚫", "YouTube Shorts", "Auto-detect and close Shorts",
+                        state.blockYouTubeShorts) { viewModel.setBlockYouTubeShorts(it) }
                     Divider(color = AntiScrollColors.Divider)
-                    ToggleRow("📸", "Instagram Reels", "Prevent Reels from opening", state.blockInstagramReels) { viewModel.setBlockInstagramReels(it) }
+                    ToggleRow("📸", "Instagram Reels", "Block Reels, Explore, and Reel Player",
+                        state.blockInstagramReels) { viewModel.setBlockInstagramReels(it) }
                     Divider(color = AntiScrollColors.Divider)
-                    ToggleRow("🎵", "TikTok", "Monitor TikTok sessions", state.blockTikTok) { viewModel.setBlockTikTok(it) }
+                    ToggleRow("👻", "Snapchat Spotlight", "Block Spotlight, Discover & Stories",
+                        state.blockSnapchat) { viewModel.setBlockSnapchat(it) }
                 }
 
+                // ── Motivation ───────────────────────────────────────────────
                 SettingsGroup("MOTIVATION") {
-                    ToggleRow("💬", "Quote Notifications", "Every 9 minutes", state.quotesEnabled) { viewModel.setQuotesEnabled(it) }
+                    ToggleRow("💬", "Quote Notifications", "Every 9 minutes",
+                        state.quotesEnabled) { viewModel.setQuotesEnabled(it) }
                     Divider(color = AntiScrollColors.Divider)
-                    ToggleRow("📳", "Haptic Feedback", "Vibrate when Shorts blocked", state.hapticEnabled) { viewModel.setHapticEnabled(it) }
+                    ToggleRow("📳", "Haptic Feedback", "Vibrate when content blocked",
+                        state.hapticEnabled) { viewModel.setHapticEnabled(it) }
                 }
 
+                // ── Bypass ───────────────────────────────────────────────────
                 SettingsGroup("BYPASS") {
                     Row(modifier = Modifier.fillMaxWidth().padding(16.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("🛡 Emergency 5-Min Bypass", style = TextStyle(fontSize = 13.sp,
                                 fontWeight = FontWeight.Medium, color = AntiScrollColors.White))
-                            Text("Temporarily disable for 5 minutes", style = TextStyle(fontSize = 11.sp, color = AntiScrollColors.DimText))
+                            Text("Temporarily disable for 5 minutes (breaks streak)",
+                                style = TextStyle(fontSize = 11.sp, color = AntiScrollColors.DimText))
                         }
                         Box(modifier = Modifier
                             .background(AntiScrollColors.BurntOrange.copy(.15f), RoundedCornerShape(8.dp))
                             .border(1.dp, AntiScrollColors.BurntOrange.copy(.4f), RoundedCornerShape(8.dp))
-                            .clip(RoundedCornerShape(8.dp)).clickable { viewModel.activateEmergencyBypass() }
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { viewModel.activateEmergencyBypass() }
                             .padding(horizontal = 12.dp, vertical = 6.dp)) {
-                            Text("ACTIVATE", style = TextStyle(fontSize = 9.sp, fontWeight = FontWeight.Bold,
-                                letterSpacing = 2.sp, color = AntiScrollColors.BurntOrange))
+                            Text(if (state.emergencyBypassActive) "ACTIVE" else "ACTIVATE",
+                                style = TextStyle(fontSize = 9.sp, fontWeight = FontWeight.Bold,
+                                    letterSpacing = 2.sp, color = AntiScrollColors.BurntOrange))
                         }
                     }
                 }
 
+                // ── Support ──────────────────────────────────────────────────
+                SettingsGroup("SUPPORT") {
+                    Row(modifier = Modifier.fillMaxWidth()
+                        .clip(RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp))
+                        .clickable { onNavigateToFeedback() }
+                        .padding(horizontal = 14.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("💌", fontSize = 16.sp)
+                            Column {
+                                Text("Feedback & Support", style = TextStyle(fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium, color = AntiScrollColors.White))
+                                Text("Rate, suggest, or report an issue",
+                                    style = TextStyle(fontSize = 10.sp, color = AntiScrollColors.DimText))
+                            }
+                        }
+                        Text("→", fontSize = 16.sp, color = AntiScrollColors.GrayText)
+                    }
+                }
+
+                // ── Privacy ──────────────────────────────────────────────────
                 SettingsGroup("PRIVACY") {
                     InfoRow("🔒", "No Data Collection", "All data stays on your device")
                     Divider(color = AntiScrollColors.Divider)
                     InfoRow("📴", "Offline First", "Works without internet connection")
                     Divider(color = AntiScrollColors.Divider)
                     Row(modifier = Modifier.fillMaxWidth().padding(16.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("🗑 Reset All Statistics", style = TextStyle(fontSize = 13.sp,
                                 fontWeight = FontWeight.Medium, color = AntiScrollColors.White))
@@ -108,7 +156,8 @@ fun SettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) {
                         Box(modifier = Modifier
                             .background(Color(0xFFCC3300).copy(.15f), RoundedCornerShape(8.dp))
                             .border(1.dp, Color(0xFFCC3300).copy(.4f), RoundedCornerShape(8.dp))
-                            .clip(RoundedCornerShape(8.dp)).clickable { viewModel.resetStatistics() }
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { viewModel.resetStatistics() }
                             .padding(horizontal = 12.dp, vertical = 6.dp)) {
                             Text("RESET", style = TextStyle(fontSize = 9.sp, fontWeight = FontWeight.Bold,
                                 letterSpacing = 2.sp, color = Color(0xFFCC3300)))
@@ -129,9 +178,12 @@ fun SettingsScreen(viewModel: MainViewModel, onBack: () -> Unit) {
 private fun SettingsGroup(title: String, content: @Composable ColumnScope.() -> Unit) {
     Column {
         Text(title, style = TextStyle(fontSize = 9.sp, fontWeight = FontWeight.Bold,
-            letterSpacing = 3.sp, color = AntiScrollColors.RedOrange), modifier = Modifier.padding(start = 2.dp, bottom = 7.dp))
-        Box(modifier = Modifier.fillMaxWidth().background(AntiScrollColors.SurfaceCard, RoundedCornerShape(14.dp))
-            .border(1.dp, AntiScrollColors.Divider, RoundedCornerShape(14.dp)).clip(RoundedCornerShape(14.dp))) {
+            letterSpacing = 3.sp, color = AntiScrollColors.RedOrange),
+            modifier = Modifier.padding(start = 2.dp, bottom = 7.dp))
+        Box(modifier = Modifier.fillMaxWidth()
+            .background(AntiScrollColors.SurfaceCard, RoundedCornerShape(14.dp))
+            .border(1.dp, AntiScrollColors.Divider, RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(14.dp))) {
             Column(modifier = Modifier.fillMaxWidth(), content = content)
         }
     }

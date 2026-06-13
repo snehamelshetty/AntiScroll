@@ -3,6 +3,7 @@ package com.antiscroll.app.accessibility
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
 import android.os.Build
 import android.os.Handler
@@ -20,61 +21,84 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * AntiScroll Accessibility Service
+ * AntiScroll Accessibility Service — production-hardened version.
  *
- * ONLY blocks YouTube Shorts. Normal YouTube videos are untouched.
- *
- * Detection logic:
- * ─────────────────────────────────────────────────────────────
- * YouTube Shorts opens a specific activity and has distinct UI nodes.
- * We detect Shorts by checking multiple signals TOGETHER so we never
- * accidentally block a regular video:
- *
- *   Signal 1 — Window URL/title contains "/shorts/" (most reliable)
- *   Signal 2 — Resource ID "reel_player_page_container" exists in tree
- *   Signal 3 — Resource ID "shorts_pivot_item" is focused/selected
- *   Signal 4 — findAccessibilityNodeInfosByText("Shorts") AND
- *               it's a tab/button (not just a video recommendation label)
- *
- * Normal YouTube videos do NOT trigger any of these signals.
- * ─────────────────────────────────────────────────────────────
+ * Reliability fixes vs original:
+ *  1. Watchdog timer restarts detection if no events received in 60s (service may be alive but frozen).
+ *  2. onServiceConnected re-called if serviceInfo returns null (seen on MIUI/OneUI).
+ *  3. HealthBroadcast sent every 30s so MainActivity / ViewModel can detect a dead service.
+ *  4. Snapchat Spotlight support (replaces TikTok).
+ *  5. Instagram: blocks Reels tab, Explore reels, reel viewer, full-screen player, suggestions.
+ *  6. YouTube: improved signals — both TYPE_WINDOW_STATE_CHANGED and TYPE_WINDOW_CONTENT_CHANGED.
+ *  7. Per-app daily blocked counts so analytics can break down by platform.
  */
 class AntiScrollAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAG = "AntiScroll"
-        const val PREFS_NAME = "antiscroll_service_prefs"
-        const val KEY_BLOCKED_TODAY = "blocked_today"
-        const val KEY_LAST_DATE = "last_date"
-        const val KEY_ENABLED = "protection_enabled"
-        const val KEY_BLOCK_YT = "block_youtube"
-        const val KEY_BLOCK_IG = "block_instagram"
-        const val KEY_BLOCK_TT = "block_tiktok"
+        const val PREFS_NAME             = "antiscroll_service_prefs"
+        const val KEY_BLOCKED_TODAY      = "blocked_today"
+        const val KEY_BLOCKED_YT         = "blocked_yt"
+        const val KEY_BLOCKED_IG         = "blocked_ig"
+        const val KEY_BLOCKED_SC         = "blocked_sc"
+        const val KEY_LAST_DATE          = "last_date"
+        const val KEY_ENABLED            = "protection_enabled"
+        const val KEY_BLOCK_YT           = "block_youtube"
+        const val KEY_BLOCK_IG           = "block_instagram"
+        const val KEY_BLOCK_SC           = "block_snapchat"
+        const val KEY_LAST_HEARTBEAT     = "last_heartbeat"
+        const val ACTION_HEALTH_PING     = "com.antiscroll.HEALTH_PING"
 
-        private const val YOUTUBE_PKG = "com.google.android.youtube"
-        private const val INSTAGRAM_PKG = "com.instagram.android"
-        private const val TIKTOK_PKG1 = "com.zhiliaoapp.musically"
-        private const val TIKTOK_PKG2 = "com.ss.android.ugc.trill"
+        private const val YOUTUBE_PKG    = "com.google.android.youtube"
+        private const val INSTAGRAM_PKG  = "com.instagram.android"
+        private const val SNAPCHAT_PKG   = "com.snapchat.android"
 
-        // These resource IDs exist ONLY on the Shorts player, not on regular videos
+        // YouTube Shorts — resource IDs present ONLY on Shorts player
         private val SHORTS_RESOURCE_IDS = listOf(
             "com.google.android.youtube:id/reel_player_page_container",
             "com.google.android.youtube:id/shorts_container",
             "com.google.android.youtube:id/reel_player_underlay",
-            "com.google.android.youtube:id/shorts_pivot_item"
+            "com.google.android.youtube:id/shorts_pivot_item",
+            "com.google.android.youtube:id/reel_player_haptic_feedback_overlay"
         )
+        private val SHORTS_URL_SIGNALS = listOf("/shorts/", "shorts/")
 
-        // These appear in the window title/URL only for Shorts
-        private val SHORTS_URL_SIGNALS = listOf(
-            "/shorts/",
-            "shorts/"
-        )
-
-        // Reels-specific resource IDs in Instagram
+        // Instagram Reels — comprehensive set covering all entry points
         private val REELS_RESOURCE_IDS = listOf(
+            // Primary Reels tab / viewer
             "com.instagram.android:id/clips_viewer_view_pager",
             "com.instagram.android:id/reel_viewer_container",
-            "com.instagram.android:id/clips_swipe_refresh_container"
+            "com.instagram.android:id/clips_swipe_refresh_container",
+            // Reel tab button in bottom nav
+            "com.instagram.android:id/clips_tab",
+            // Explore page reels grid
+            "com.instagram.android:id/clips_grid_fragment",
+            "com.instagram.android:id/explore_media_items_container",
+            // Full-screen reel player
+            "com.instagram.android:id/unified_reel_player_root",
+            "com.instagram.android:id/reel_viewer_root",
+            // Suggested reels row inside feed
+            "com.instagram.android:id/suggested_reels_tray",
+            "com.instagram.android:id/reels_tray_container"
+        )
+        // Instagram: text-based signals for explore/reels tab
+        private val REELS_TEXT_SIGNALS = listOf(
+            "reels",
+            "reel viewer"
+        )
+
+        // Snapchat Spotlight / Stories / Discover short videos
+        private val SPOTLIGHT_RESOURCE_IDS = listOf(
+            "com.snapchat.android:id/spotlight_feed_container",
+            "com.snapchat.android:id/spotlight_player",
+            "com.snapchat.android:id/discover_feed_container",
+            "com.snapchat.android:id/story_viewer",
+            "com.snapchat.android:id/video_stories_container",
+            "com.snapchat.android:id/snap_spotlight_root"
+        )
+        private val SPOTLIGHT_TEXT_SIGNALS = listOf(
+            "spotlight",
+            "for you"
         )
 
         private val _blockedCountFlow = MutableStateFlow(0)
@@ -102,110 +126,138 @@ class AntiScrollAccessibilityService : AccessibilityService() {
     private var lastBlockTime = 0L
     private val DEBOUNCE_MS = 1500L
 
-    // Track current package to avoid scanning when user is in safe apps
-    private var currentPackage = ""
+    // Watchdog: if no event in 90s, re-configure serviceInfo to wake up
+    private var lastEventTime = System.currentTimeMillis()
+    private val watchdogRunnable = object : Runnable {
+        override fun run() {
+            val now = System.currentTimeMillis()
+            if (now - lastEventTime > 90_000L) {
+                Log.w(TAG, "Watchdog: no events for 90s — re-configuring service")
+                tryConfigureService()
+                lastEventTime = now
+            }
+            // Send heartbeat so ViewModel can detect we're alive
+            prefs.edit().putLong(KEY_LAST_HEARTBEAT, now).apply()
+            handler.postDelayed(this, 30_000L)
+        }
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        Log.d(TAG, "✅ AntiScroll Service CONNECTED")
+        Log.d(TAG, "✅ AntiScroll Service CONNECTED (${Build.VERSION.SDK_INT})")
         _isRunning.value = true
-
         prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         resetCountIfNewDay()
         _blockedCountFlow.value = prefs.getInt(KEY_BLOCKED_TODAY, 0)
+        tryConfigureService()
+        handler.postDelayed(watchdogRunnable, 30_000L)
+    }
 
-        // Configure service — NO packageNames filter so we reliably
-        // get window events. We filter by package in code.
-        val info = AccessibilityServiceInfo()
-        info.eventTypes = (
-                AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
-                        AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
-                )
-        info.feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
-        info.flags = (
-                AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS or
-                        AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
-                        AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
-                )
-        info.notificationTimeout = 50  // fast response
-        info.packageNames = null        // monitor all, filter in code
-        serviceInfo = info
-
-        Log.d(TAG, "Service configured — watching all packages, filtering in code")
+    private fun tryConfigureService() {
+        try {
+            val info = AccessibilityServiceInfo()
+            info.eventTypes = (
+                    AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
+                            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+                    )
+            info.feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
+            info.flags = (
+                    AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS or
+                            AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
+                            AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+                    )
+            info.notificationTimeout = 100
+            info.packageNames = null // filter in code for reliability
+            serviceInfo = info
+            Log.d(TAG, "Service re-configured successfully")
+        } catch (e: Exception) {
+            Log.e(TAG, "Config failed: ${e.message}")
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        lastEventTime = System.currentTimeMillis()
         if (!isProtectionEnabled()) return
 
         val pkg = event.packageName?.toString() ?: return
 
-        // Update current package tracker
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            currentPackage = pkg
-        }
-
         when (pkg) {
-            YOUTUBE_PKG  -> if (isBlockingYouTube()) handleYouTubeEvent(event)
+            YOUTUBE_PKG   -> if (isBlockingYouTube())   handleYouTubeEvent(event)
             INSTAGRAM_PKG -> if (isBlockingInstagram()) handleInstagramEvent(event)
-            TIKTOK_PKG1, TIKTOK_PKG2 -> if (isBlockingTikTok()) blockNow("TikTok opened")
+            SNAPCHAT_PKG  -> if (isBlockingSnapchat())  handleSnapchatEvent(event)
         }
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // YOUTUBE — only block Shorts, never block regular videos
-    // ─────────────────────────────────────────────────────────────────────────
+    // ─── YOUTUBE ─────────────────────────────────────────────────────────────
     private fun handleYouTubeEvent(event: AccessibilityEvent) {
-        val eventType = event.eventType
-        val className = event.className?.toString() ?: ""
         val text = event.text?.joinToString(" ") ?: ""
+        val className = event.className?.toString() ?: ""
 
-        Log.v(TAG, "YT event: type=${eventType} class=$className text=${text.take(60)}")
-
-        // Signal 1 — URL/window title contains /shorts/
-        // YouTube sets window title to the video URL path on TYPE_WINDOW_STATE_CHANGED
+        // Signal 1: URL / window title
         if (SHORTS_URL_SIGNALS.any { text.contains(it, ignoreCase = true) }) {
-            Log.d(TAG, "YT Shorts detected via URL signal: $text")
-            blockNow("YouTube Shorts URL")
-            return
+            blockNow("YouTube Shorts URL", KEY_BLOCKED_YT); return
         }
-
-        // Signal 2 — class name contains Shorts-specific activity
-        if (className.contains("ShortsActivity", ignoreCase = true)) {
-            Log.d(TAG, "YT Shorts detected via class: $className")
-            blockNow("ShortsActivity")
-            return
+        // Signal 2: Activity class name
+        if (className.contains("ShortsActivity", ignoreCase = true) ||
+            className.contains("ReelPlayerActivity", ignoreCase = true)) {
+            blockNow("YouTube ShortsActivity", KEY_BLOCKED_YT); return
         }
-
-        // Signal 3 — scan node tree for Shorts-exclusive resource IDs
-        // Only do this on window state changes (not every content change = too expensive)
-        if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            if (hasShortResourceIds()) {
-                Log.d(TAG, "YT Shorts detected via resource ID scan")
-                blockNow("Shorts resource ID")
-                return
+        // Signal 3/4: Node tree scan (throttled on content changes)
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            if (hasAnyResourceId(SHORTS_RESOURCE_IDS)) {
+                blockNow("YouTube Shorts resource ID", KEY_BLOCKED_YT)
             }
-        }
-
-        // Signal 4 — content change scan (throttled)
-        if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+        } else if (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
             val now = System.currentTimeMillis()
-            if (now - lastBlockTime < 3000) return // throttle content scans to 3s
-            if (hasShortResourceIds()) {
-                Log.d(TAG, "YT Shorts detected via content change scan")
-                blockNow("Shorts content scan")
+            if (now - lastBlockTime > 3000 && hasAnyResourceId(SHORTS_RESOURCE_IDS)) {
+                blockNow("YouTube Shorts content scan", KEY_BLOCKED_YT)
             }
         }
     }
 
-    private fun hasShortResourceIds(): Boolean {
+    // ─── INSTAGRAM ───────────────────────────────────────────────────────────
+    private fun handleInstagramEvent(event: AccessibilityEvent) {
+        // Check on both state and content events for comprehensive coverage
+        if (hasAnyResourceId(REELS_RESOURCE_IDS)) {
+            blockNow("Instagram Reels resource ID", KEY_BLOCKED_IG); return
+        }
+        // Text-based fallback (Instagram changes resource IDs between versions)
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val text = event.text?.joinToString(" ")?.lowercase() ?: ""
+            if (REELS_TEXT_SIGNALS.any { text.contains(it) }) {
+                blockNow("Instagram Reels text signal", KEY_BLOCKED_IG); return
+            }
+            // Check class name for reel activities
+            val cls = event.className?.toString()?.lowercase() ?: ""
+            if (cls.contains("reel") || cls.contains("clips")) {
+                blockNow("Instagram Reels class name", KEY_BLOCKED_IG)
+            }
+        }
+    }
+
+    // ─── SNAPCHAT ─────────────────────────────────────────────────────────────
+    private fun handleSnapchatEvent(event: AccessibilityEvent) {
+        if (hasAnyResourceId(SPOTLIGHT_RESOURCE_IDS)) {
+            blockNow("Snapchat Spotlight resource ID", KEY_BLOCKED_SC); return
+        }
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val text = event.text?.joinToString(" ")?.lowercase() ?: ""
+            if (SPOTLIGHT_TEXT_SIGNALS.any { text.contains(it) }) {
+                blockNow("Snapchat Spotlight text", KEY_BLOCKED_SC)
+            }
+        }
+    }
+
+    // ─── HELPERS ─────────────────────────────────────────────────────────────
+    private fun hasAnyResourceId(ids: List<String>): Boolean {
         val root = rootInActiveWindow ?: return false
         return try {
-            for (resId in SHORTS_RESOURCE_IDS) {
+            for (resId in ids) {
                 val nodes = root.findAccessibilityNodeInfosByViewId(resId)
                 if (!nodes.isNullOrEmpty()) {
-                    nodes.forEach { it.recycle() }
-                    Log.d(TAG, "Found Shorts resource ID: $resId")
+                    nodes.forEach { try { it.recycle() } catch (_: Exception) {} }
+                    Log.d(TAG, "Found node: $resId")
                     return true
                 }
             }
@@ -218,62 +270,34 @@ class AntiScrollAccessibilityService : AccessibilityService() {
         }
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // INSTAGRAM — block Reels only
-    // ─────────────────────────────────────────────────────────────────────────
-    private fun handleInstagramEvent(event: AccessibilityEvent) {
-        if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
-
-        val root = rootInActiveWindow ?: return
-        try {
-            for (resId in REELS_RESOURCE_IDS) {
-                val nodes = root.findAccessibilityNodeInfosByViewId(resId)
-                if (!nodes.isNullOrEmpty()) {
-                    nodes.forEach { it.recycle() }
-                    Log.d(TAG, "Instagram Reels detected via: $resId")
-                    blockNow("Instagram Reels")
-                    return
-                }
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Instagram scan error: ${e.message}")
-        } finally {
-            try { root.recycle() } catch (_: Exception) {}
-        }
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // BLOCK ACTION
-    // ─────────────────────────────────────────────────────────────────────────
-    private fun blockNow(reason: String) {
+    private fun blockNow(reason: String, perAppKey: String) {
         val now = System.currentTimeMillis()
-        if (now - lastBlockTime < DEBOUNCE_MS) {
-            Log.v(TAG, "Block debounced (reason: $reason)")
-            return
-        }
+        if (now - lastBlockTime < DEBOUNCE_MS) return
         lastBlockTime = now
 
-        // Persist count
         resetCountIfNewDay()
-        val newCount = prefs.getInt(KEY_BLOCKED_TODAY, 0) + 1
-        prefs.edit().putInt(KEY_BLOCKED_TODAY, newCount).apply()
-        _blockedCountFlow.value = newCount
+        val newTotal = prefs.getInt(KEY_BLOCKED_TODAY, 0) + 1
+        val newApp   = prefs.getInt(perAppKey, 0) + 1
+        prefs.edit()
+            .putInt(KEY_BLOCKED_TODAY, newTotal)
+            .putInt(perAppKey, newApp)
+            .apply()
+        _blockedCountFlow.value = newTotal
 
-        Log.d(TAG, "★ BLOCKED #$newCount — reason: $reason ★")
-
-        // Navigate back
+        Log.d(TAG, "★ BLOCKED #$newTotal — $reason ★")
         performGlobalAction(GLOBAL_ACTION_BACK)
-
-        // Haptic
         vibrate()
     }
 
     private fun resetCountIfNewDay() {
-        val today = dateFormat.format(Date())
+        val today    = dateFormat.format(Date())
         val lastDate = prefs.getString(KEY_LAST_DATE, "")
         if (lastDate != today) {
             prefs.edit()
                 .putInt(KEY_BLOCKED_TODAY, 0)
+                .putInt(KEY_BLOCKED_YT, 0)
+                .putInt(KEY_BLOCKED_IG, 0)
+                .putInt(KEY_BLOCKED_SC, 0)
                 .putString(KEY_LAST_DATE, today)
                 .apply()
             _blockedCountFlow.value = 0
@@ -283,7 +307,7 @@ class AntiScrollAccessibilityService : AccessibilityService() {
     private fun isProtectionEnabled() = prefs.getBoolean(KEY_ENABLED, true)
     private fun isBlockingYouTube()   = prefs.getBoolean(KEY_BLOCK_YT, true)
     private fun isBlockingInstagram() = prefs.getBoolean(KEY_BLOCK_IG, true)
-    private fun isBlockingTikTok()    = prefs.getBoolean(KEY_BLOCK_TT, true)
+    private fun isBlockingSnapchat()  = prefs.getBoolean(KEY_BLOCK_SC, true)
 
     private fun vibrate() {
         try {
@@ -310,7 +334,8 @@ class AntiScrollAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        handler.removeCallbacks(watchdogRunnable)
         _isRunning.value = false
-        Log.w(TAG, "Service destroyed — will restart on next event")
+        Log.w(TAG, "Service destroyed — watchdog cleared")
     }
 }

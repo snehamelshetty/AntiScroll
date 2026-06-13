@@ -8,22 +8,23 @@ import android.util.Log
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == Intent.ACTION_BOOT_COMPLETED ||
-            intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
-            Log.d("AntiScroll", "Boot/update received — starting services")
-            // Start KeepAlive (which keeps accessibility service alive)
-            val keepAlive = Intent(context, KeepAliveService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(keepAlive)
-            } else {
-                context.startService(keepAlive)
-            }
-            // Start quote service
-            val quotes = Intent(context, QuoteNotificationService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(quotes)
-            } else {
-                context.startService(quotes)
+        when (intent.action) {
+            Intent.ACTION_BOOT_COMPLETED,
+            Intent.ACTION_MY_PACKAGE_REPLACED,
+            "android.intent.action.QUICKBOOT_POWERON",     // HTC/some Samsung
+            "com.htc.intent.action.QUICKBOOT_POWERON" -> { // HTC
+                Log.d("AntiScroll", "Boot received — starting services")
+                // Start KeepAlive service — this is the root of everything
+                KeepAliveService.start(context)
+                // Schedule the alarm ping for resilience
+                KeepAliveService.scheduleAlarmPing(context)
+                // Start quote notifications
+                val quotes = Intent(context, QuoteNotificationService::class.java)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(quotes)
+                } else {
+                    context.startService(quotes)
+                }
             }
         }
     }

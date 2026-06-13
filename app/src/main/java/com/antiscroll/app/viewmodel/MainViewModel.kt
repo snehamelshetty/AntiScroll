@@ -12,6 +12,9 @@ import com.antiscroll.app.data.UserPreferences
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -25,47 +28,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val state: StateFlow<AppState> = _state
 
     private var quoteIndex = 0
+    private val dateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
 
     init {
-        // 1. Load persisted prefs
+        // 1. Stream persisted preferences → UI state
         viewModelScope.launch {
             prefs.preferencesFlow.collect { saved ->
                 _state.update {
                     it.copy(
+                        isProtectionEnabled = saved.isProtectionEnabled,
                         shortsBlockedToday  = saved.shortsBlockedToday,
                         minutesSaved        = saved.minutesSaved,
                         focusStreak         = saved.focusStreak,
                         weeklyStats         = saved.weeklyStats,
+                        weeklyDates         = saved.weeklyDates,
                         blockYouTubeShorts  = saved.blockYouTubeShorts,
                         blockInstagramReels = saved.blockInstagramReels,
-                        blockTikTok         = saved.blockTikTok,
+                        blockSnapchat       = saved.blockSnapchat,
                         quotesEnabled       = saved.quotesEnabled,
                         hapticEnabled       = saved.hapticEnabled,
-                        isProtectionEnabled = saved.isProtectionEnabled,
+                        streakInfo          = saved.streakInfo,
                     )
                 }
             }
         }
 
-        // 2. Initial setup
+        // 2. Initial quote + loading flag
         viewModelScope.launch {
             _state.update { it.copy(currentQuote = QuoteRepository.getRandom().text) }
             _isLoading.value = false
+        }
 
-            // Poll accessibility status every 2 seconds
+        // 3. Poll accessibility service status + heartbeat every 2s
+        viewModelScope.launch {
             while (true) {
                 val isEnabled = isAccessibilityEnabled()
-                _state.update { it.copy(isAccessibilityEnabled = isEnabled) }
+                val heartbeat = ctx.getSharedPreferences(
+                    AntiScrollAccessibilityService.PREFS_NAME, Context.MODE_PRIVATE
+                ).getLong(AntiScrollAccessibilityService.KEY_LAST_HEARTBEAT, 0L)
+                val alive = System.currentTimeMillis() - heartbeat < 60_000L && isEnabled
+
+                _state.update { it.copy(isAccessibilityEnabled = isEnabled, serviceAlive = alive) }
                 delay(2000)
             }
         }
 
-        // 3. Quote rotation every 9 minutes
+        // 4. Quote rotation every 9 minutes
         viewModelScope.launch {
             while (true) {
                 for (second in 0 until 540) {
-                    val remaining = (540 - second) / 60
-                    _state.update { it.copy(minutesUntilNextQuote = remaining) }
+                    _state.update { it.copy(minutesUntilNextQuote = (540 - second) / 60) }
                     delay(1000)
                 }
                 quoteIndex = (quoteIndex + 1) % QuoteRepository.ALL_QUOTES.size
@@ -73,50 +85,67 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // 4. Observe blocks from the accessibility service
-        // The service uses SharedPreferences to survive process boundaries.
-        // We poll it here to update the UI and persist to DataStore.
+        // 5. Poll service SharedPrefs for block counts (cross-process bridge)
         viewModelScope.launch {
-            var lastKnownCount = 0
+            var lastKnown = 0
             while (true) {
-                delay(500) // check every 500ms
-                val servicePrefs = ctx.getSharedPreferences(
-                    "antiscroll_service_prefs", Context.MODE_PRIVATE
+                delay(500)
+                val sp = ctx.getSharedPreferences(
+                    AntiScrollAccessibilityService.PREFS_NAME, Context.MODE_PRIVATE
                 )
-                val serviceCount = servicePrefs.getInt("blocked_today", 0)
-                if (serviceCount > lastKnownCount) {
-                    // Service blocked something new — persist it properly
-                    val delta = serviceCount - lastKnownCount
+                val serviceCount = sp.getInt(AntiScrollAccessibilityService.KEY_BLOCKED_TODAY, 0)
+                if (serviceCount > lastKnown) {
+                    val delta = serviceCount - lastKnown
                     repeat(delta) { prefs.incrementShortsBlocked() }
-                    lastKnownCount = serviceCount
-                    // Force re-read from DataStore to update UI
+                    lastKnown = serviceCount
                 }
-                // Also sync the current count to UI directly for instant feedback
                 _state.update { it.copy(shortsBlockedToday = serviceCount) }
             }
         }
+
+        // 6. Daily streak tick — runs once per day when protection is on
+        viewModelScope.launch {
+            while (true) {
+                if (_state.value.isProtectionEnabled) {
+                    prefs.tickStreakIfProtectionOn()
+                }
+                delay(60_000L) // check every minute (cheap — DataStore deduplicates)
+            }
+        }
     }
+
+    // ── ACTIONS ──────────────────────────────────────────────────────────────
 
     fun toggleProtection() {
         val newVal = !_state.value.isProtectionEnabled
         viewModelScope.launch {
             prefs.setProtectionEnabled(newVal)
             _state.update { it.copy(isProtectionEnabled = newVal) }
-            // Write to SharedPrefs so service can read it (no binder needed)
             AntiScrollAccessibilityService.setProtectionEnabled(newVal, ctx)
+            // If user disabled protection, break the streak
+            if (!newVal) {
+                prefs.breakStreak()
+                _state.update { it.copy(focusStreak = 0, streakInfo = prefs.computeStreakInfo(0)) }
+            }
         }
     }
 
     fun setBlockYouTubeShorts(v: Boolean) = viewModelScope.launch {
-        prefs.setBlockYouTube(v); _state.update { it.copy(blockYouTubeShorts = v) }
+        prefs.setBlockYouTube(v)
+        _state.update { it.copy(blockYouTubeShorts = v) }
+        AntiScrollAccessibilityService.setAppBlocking(AntiScrollAccessibilityService.KEY_BLOCK_YT, v, ctx)
     }
 
     fun setBlockInstagramReels(v: Boolean) = viewModelScope.launch {
-        prefs.setBlockInstagram(v); _state.update { it.copy(blockInstagramReels = v) }
+        prefs.setBlockInstagram(v)
+        _state.update { it.copy(blockInstagramReels = v) }
+        AntiScrollAccessibilityService.setAppBlocking(AntiScrollAccessibilityService.KEY_BLOCK_IG, v, ctx)
     }
 
-    fun setBlockTikTok(v: Boolean) = viewModelScope.launch {
-        prefs.setBlockTikTok(v); _state.update { it.copy(blockTikTok = v) }
+    fun setBlockSnapchat(v: Boolean) = viewModelScope.launch {
+        prefs.setBlockSnapchat(v)
+        _state.update { it.copy(blockSnapchat = v) }
+        AntiScrollAccessibilityService.setAppBlocking(AntiScrollAccessibilityService.KEY_BLOCK_SC, v, ctx)
     }
 
     fun setQuotesEnabled(v: Boolean) = viewModelScope.launch {
@@ -139,31 +168,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resetStatistics() = viewModelScope.launch {
         prefs.resetStatistics()
-        // Also reset the service SharedPrefs
-        ctx.getSharedPreferences("antiscroll_service_prefs", Context.MODE_PRIVATE)
-            .edit().putInt("blocked_today", 0).apply()
+        ctx.getSharedPreferences(AntiScrollAccessibilityService.PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putInt(AntiScrollAccessibilityService.KEY_BLOCKED_TODAY, 0).apply()
         _state.update {
             it.copy(
                 shortsBlockedToday = 0,
                 minutesSaved = 0,
                 focusStreak = 0,
-                weeklyStats = listOf(0, 0, 0, 0, 0, 0, 0)
+                weeklyStats = List(7) { 0 },
+                streakInfo = prefs.computeStreakInfo(0)
             )
         }
     }
 
     private fun isAccessibilityEnabled(): Boolean {
-        val enabledServices = Settings.Secure.getString(
+        val enabled = Settings.Secure.getString(
             ctx.contentResolver,
             Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
         ) ?: return false
-
-        val target = "${ctx.packageName}/${AntiScrollAccessibilityService::class.java.name}"
+        val target   = "${ctx.packageName}/${AntiScrollAccessibilityService::class.java.name}"
         val splitter = TextUtils.SimpleStringSplitter(':')
-        splitter.setString(enabledServices)
+        splitter.setString(enabled)
         while (splitter.hasNext()) {
-            val component = splitter.next()
-            if (component.equals(target, ignoreCase = true)) return true
+            if (splitter.next().equals(target, ignoreCase = true)) return true
         }
         return false
     }
